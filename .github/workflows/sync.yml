@@ -1,0 +1,65 @@
+name: Sync Forks
+
+on:
+  schedule:
+    - cron: '0 */4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Sync installed forks
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -uo pipefail
+          failed=0
+          count=0
+
+          while IFS=$'\t' read -r repo branch is_private; do
+            [ -z "$repo" ] && continue
+            count=$((count + 1))
+
+            if [ "$is_private" = "true" ]; then
+              label="[private fork]"
+            else
+              label="$repo"
+            fi
+
+            if output=$(gh api -X POST "repos/$repo/merge-upstream" -f "branch=$branch" 2>&1); then
+              if [ "$is_private" = "true" ]; then
+                echo "OK: $label ($branch)"
+              else
+                msg=$(jq -r '.message // "synced"' <<<"$output" 2>/dev/null || echo "synced")
+                echo "OK: $label ($branch) — $msg"
+              fi
+            else
+              if [ "$is_private" = "true" ]; then
+                echo "::error::Failed to sync $label ($branch)"
+              else
+                echo "::error::Failed to sync $label ($branch): $output"
+              fi
+              failed=1
+            fi
+          done < <(
+            gh api /installation/repositories --paginate \
+              --jq '.repositories[] | select(.fork and (.archived | not)) | [.full_name, .default_branch, (.private | tostring)] | @tsv'
+          )
+
+          echo "Processed $count fork(s)."
+          exit "$failed"
